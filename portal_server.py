@@ -526,7 +526,15 @@ def _parse_jsonl_messages_from_file(log_path):
                 except json.JSONDecodeError:
                     continue
 
+                # Claude Code >=2.1.318 writes type="api-request-blob" lines that
+                # replay whole API requests (role/content, no uuid, no timestamp).
+                # They are not chat turns; parsing them duplicated old messages.
+                if entry.get("type") not in ("user", "assistant"):
+                    continue
+
                 msg = entry.get("message", {})
+                if not isinstance(msg, dict):
+                    continue
                 role = msg.get("role", entry.get("type", ""))
 
                 if role not in ("user", "assistant"):
@@ -607,6 +615,9 @@ def _parse_jsonl_messages_from_file(log_path):
     return messages
 
 
+_BLOB_DUP_ID_RE = re.compile(r"^msg-[0-9a-f]{8}-\d+$")
+
+
 def _load_portal_messages():
     """Load messages sent via the portal chat, filtering out noise."""
     messages = []
@@ -626,6 +637,10 @@ def _load_portal_messages():
                         continue
                     if len(msg_text) <= 2 and not any(c.isalnum() for c in msg_text):
                         continue  # Skip stray pipe/bracket/noise artifacts
+                    # Rows mirrored from api-request-blob replays (positional,
+                    # uuid-less ids) are duplicates; hide at read time, never delete.
+                    if _BLOB_DUP_ID_RE.match(str(entry.get("id", ""))):
+                        continue
                     messages.append(entry)
                 except json.JSONDecodeError:
                     continue
