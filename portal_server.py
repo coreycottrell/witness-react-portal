@@ -891,8 +891,44 @@ def _dnorm(s):
     return re.sub(r"\s+", " ", s or "").strip().casefold()
 
 
+_CLAUDE_FG_RE = re.compile(r"^(claude\b.*|node|\d+\.\d+\.\d+.*)$", re.IGNORECASE)
+_last_not_claude_journal = 0.0
+
+
+def _pane_foreground_command(target):
+    """The target pane's foreground process name (tmux #{pane_current_command}), or None when tmux cannot say."""
+    try:
+        r = subprocess.run(["tmux", "display-message", "-p", "-t", target, "#{pane_current_command}"],
+                           capture_output=True, text=True, timeout=5)
+    except Exception:
+        return None
+    if r.returncode != 0:
+        return None
+    return (r.stdout or "").strip() or None
+
+
+def _command_is_claude(cmd):
+    """True for Claude Code (`claude`, a versioned binary name such as 2.1.318, or its `node` host). A shell or anything else is NOT claude."""
+    return bool(cmd and _CLAUDE_FG_RE.match(cmd.strip()))
+
+
+def _target_is_not_claude(target):
+    """FOREGROUND GUARD (ticket 4268, 2026-12-10, emergency-class): True when tmux says the target pane's foreground is NOT claude (a bash prompt after
+    claude exited or while it is being relaunched). Typing an operator message there runs it as SHELL input; the message must stay queued and be
+    redelivered by the confirm loop / startup replay once claude is back. An unreadable pane (tmux cannot say) is NOT refused: the old behaviour stands."""
+    global _last_not_claude_journal
+    fg = _pane_foreground_command(target)
+    if fg is None or _command_is_claude(fg):
+        return False
+    if time.time() - _last_not_claude_journal > 60:          # the confirm loop retries every ~1.5 s: journal once a minute
+        _last_not_claude_journal = time.time()
+        _djournal("refused_not_claude", "-", pane=str(target), foreground=fg)
+    return True
+
+
 def _send_text(target, tagged):
     """Type + submit a tagged message into a tmux pane. Returns True on success.
+    Returns False WITHOUT typing anything when the pane's foreground is not claude (see _target_is_not_claude); the caller keeps the message queued.
 
     LARGE-MESSAGE FIX (task#36, 2026-09-21): the previous implementation used
     `tmux send-keys -t <pane> -l "\\n<tagged>"`. tmux HARD-REJECTS any send-keys
@@ -906,6 +942,8 @@ def _send_text(target, tagged):
     intact. Downstream behaviour is preserved: the leading literal newline
     clears any partial composer input, and a separate Enter keypress submits —
     so the existing composer-readback / needle confirm loop is unchanged."""
+    if _target_is_not_claude(target):
+        return False
     tmp_path = None
     buf = f"portalmsg-{os.getpid()}-{int(time.time() * 1000000)}"
     try:
@@ -2270,6 +2308,14 @@ async def api_inject_pane(request: Request) -> JSONResponse:
         _logging.getLogger("uvicorn.error").warning("PROBE via inject_pane: client=%s pane=%s msg=%s headers=%s", _client, pane_id, message[:120], _json.dumps(_headers))
     if not pane_id or not message:
         return JSONResponse({"error": "pane_id and message required"}, status_code=400)
+    # 4268 (2026-12-10): Primary's own pane never takes keystrokes while its foreground is not claude (a bash prompt would run the text as a command).
+    try:
+        _role = subprocess.run(["tmux", "display-message", "-p", "-t", pane_id, "#{@aiciv-role}"],
+                               capture_output=True, text=True, timeout=5).stdout.strip()
+    except Exception:
+        _role = ""
+    if (_role == "primary" or pane_id == _find_primary_pane()) and _target_is_not_claude(pane_id):
+        return JSONResponse({"error": "pane foreground is not claude; nothing was typed", "status": "refused"}, status_code=409)
     try:
         subprocess.run(["tmux", "send-keys", "-t", pane_id, "-l", message],
                        check=True, stderr=subprocess.DEVNULL)
