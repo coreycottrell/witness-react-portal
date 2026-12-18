@@ -24,6 +24,7 @@ import re
 import secrets
 import subprocess
 import tempfile
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -618,35 +619,95 @@ def _parse_jsonl_messages_from_file(log_path):
 _BLOB_DUP_ID_RE = re.compile(r"^msg-[0-9a-f]{8}-\d+$")
 
 
-def _load_portal_messages():
-    """Load messages sent via the portal chat, filtering out noise."""
-    messages = []
-    if not PORTAL_CHAT_LOG.exists():
-        return messages
+def _portal_row_to_message(line):
+    """Parse one portal-chat.jsonl line into a chat message dict, or None to skip it.
+
+    Same filters as the old whole-file loader: blank, bad JSON, empty text, stray
+    pipe/bracket noise, and api-request-blob positional duplicate ids are skipped.
+    A malformed row (non-dict, non-string text) is skipped on its own; the old loader
+    let it abort the whole load and silently dropped every row after it.
+    """
+    line = line.strip()
+    if not line:
+        return None
     try:
-        with PORTAL_CHAT_LOG.open("r") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    entry = json.loads(line)
-                    # Filter noise from portal log (stray pipes, single chars, etc.)
-                    msg_text = entry.get("text", "").strip()
-                    if not msg_text:
-                        continue
-                    if len(msg_text) <= 2 and not any(c.isalnum() for c in msg_text):
-                        continue  # Skip stray pipe/bracket/noise artifacts
-                    # Rows mirrored from api-request-blob replays (positional,
-                    # uuid-less ids) are duplicates; hide at read time, never delete.
-                    if _BLOB_DUP_ID_RE.match(str(entry.get("id", ""))):
-                        continue
-                    messages.append(entry)
-                except json.JSONDecodeError:
-                    continue
-    except Exception:
-        pass
-    return messages
+        entry = json.loads(line)
+        # Filter noise from portal log (stray pipes, single chars, etc.)
+        msg_text = entry.get("text", "").strip()
+    except (ValueError, AttributeError):
+        return None
+    if not msg_text:
+        return None
+    if len(msg_text) <= 2 and not any(c.isalnum() for c in msg_text):
+        return None  # Skip stray pipe/bracket/noise artifacts
+    # Rows mirrored from api-request-blob replays (positional,
+    # uuid-less ids) are duplicates; hide at read time, never delete.
+    if _BLOB_DUP_ID_RE.match(str(entry.get("id", ""))):
+        return None
+    return entry
+
+
+# Incremental reader state for portal-chat.jsonl (append-only, 150+ MB, 200k+ rows).
+# Re-parsing the whole file on every cache miss cost ~0.65 s and ~52% CPU of one core
+# (ws_chat polls every 0.8 s, the old cache TTL was 1.0 s). Now the file is parsed ONCE
+# and later calls read only the bytes appended since the last call. A shrunk file or a
+# different inode (rotation, truncate, replace) resets and re-reads from the start.
+_portal_inc = {"ino": None, "off": 0, "messages": []}
+_portal_inc_lock = threading.Lock()
+_portal_inc_stats = {"full_reads": 0, "incremental_reads": 0, "bytes_read": 0}
+
+
+def _load_portal_messages():
+    """Load messages sent via the portal chat, filtering out noise.
+
+    Incremental: returns the same list object while the file is unchanged. Callers
+    must treat it as read-only (copy it, as _parse_all_messages does, to mutate)."""
+    with _portal_inc_lock:
+        try:
+            st = PORTAL_CHAT_LOG.stat()
+        except OSError:
+            _portal_inc.update(ino=None, off=0, messages=[])
+            return _portal_inc["messages"]
+        st_ino, st_size = st.st_ino, st.st_size
+        if _portal_inc["ino"] != st_ino or st_size < _portal_inc["off"]:
+            _portal_inc.update(ino=st_ino, off=0, messages=[])
+            _portal_inc_stats["full_reads"] += 1
+        if st_size == _portal_inc["off"]:
+            return _portal_inc["messages"]
+        try:
+            with PORTAL_CHAT_LOG.open("rb") as fb:
+                fb.seek(_portal_inc["off"])
+                data = fb.read(st_size - _portal_inc["off"])
+        except OSError:
+            return _portal_inc["messages"]
+        if not data:
+            return _portal_inc["messages"]
+        _portal_inc_stats["incremental_reads"] += 1
+        _portal_inc_stats["bytes_read"] += len(data)
+        cut = data.rfind(b"\n")
+        complete, rest = data[:cut + 1], data[cut + 1:]
+        consumed = len(complete)
+        new_msgs = []
+        for raw in complete.split(b"\n"):
+            m = _portal_row_to_message(raw.decode("utf-8", errors="replace"))
+            if m is not None:
+                new_msgs.append(m)
+        if rest.strip():
+            # A final row with no trailing newline: take it only if it is already a
+            # complete JSON object (a writer mid-append is picked up once finished).
+            try:
+                ok = isinstance(json.loads(rest.decode("utf-8")), dict)
+            except ValueError:
+                ok = False
+            if ok:
+                m = _portal_row_to_message(rest.decode("utf-8", errors="replace"))
+                if m is not None:
+                    new_msgs.append(m)
+                consumed += len(rest)
+        # Publish a NEW list so a caller still holding the previous one never sees it grow.
+        _portal_inc["messages"] = _portal_inc["messages"] + new_msgs if new_msgs else _portal_inc["messages"]
+        _portal_inc["off"] += consumed
+        return _portal_inc["messages"]
 
 
 def _save_portal_message(text, role="user", source=None, sender=None):
@@ -675,56 +736,53 @@ def _save_portal_message(text, role="user", source=None, sender=None):
     return entry
 
 
-# CPU-spin fix (2026-07-09): _parse_all_messages fully re-read+re-parsed the 10
-# newest session JSONLs (~20MB) PLUS the entire portal-chat.jsonl (grew to ~53MB)
-# on EVERY call. ws_chat calls this every 0.8s PER connected client; with 5 live
-# ws_chat clients that is ~0.47s x 5 / 0.8s = ~291% demanded CPU on the single
-# asyncio event loop -> one core pinned at ~95% AND the loop permanently backlogged,
-# so every HTTP request starved ~4s and "/" timed out. Same class as the P3
-# /api/context fix. Fix: a short TTL cache shared across all callers/clients so N
-# concurrent ws_chat clients trigger ONE parse per _PARSE_ALL_TTL, not N per 0.8s.
-# Cache invalidates immediately when the portal-chat log or newest session file
-# changes (mtime+size), so freshness is preserved. Backup: portal_server.py.bak.parsecache.*
-_PARSE_ALL_TTL = 1.0            # seconds; rapid multi-client polls reuse one parse
-_parse_all_cache: dict = {}    # last_n -> (expires_at, signature, result_list)
+# CPU-spin fix (2026-07-09, reworked 2026-12-18): _parse_all_messages used to fully
+# re-read+re-parse the newest session JSONLs PLUS the entire portal-chat.jsonl on EVERY
+# call, and ws_chat calls it every 0.8 s per connected client. The 07-09 fix added a 1.0 s
+# TTL cache, which is SHORTER than ws_chat's poll interval, so every poll was a miss and
+# still re-parsed the whole portal log (159 MB, 226k rows, 0.65 s): ~108 MB/s of reads and
+# ~52% of a core for days (infra wf_5fb7baac-ba6). Now the merged result is valid for as
+# long as the file signature (path, mtime_ns, size, inode of the portal log and of each
+# session log in use) is unchanged, with no time limit, and the portal log is read
+# incrementally (_load_portal_messages: only the appended tail) when it does change.
+_parse_all_cache: dict = {}    # last_n -> (signature, result_list)
 
 
-def _parse_all_signature():
-    """Cheap change-signature: (mtime,size) of portal-chat log + newest session file.
-    Stat-only — no reads. Any new message bumps one of these, invalidating the cache."""
+def _parse_all_signature(session_paths=None):
+    """Cheap change-signature of everything _parse_all_messages reads. Stat-only, no reads.
+    Any new message bumps the size/mtime of the portal log or of a session log."""
     parts = []
     try:
         st = PORTAL_CHAT_LOG.stat()
-        parts.append((st.st_mtime, st.st_size))
+        parts.append((st.st_ino, st.st_mtime_ns, st.st_size))
     except Exception:
-        parts.append((0, 0))
-    try:
-        paths = _get_all_session_log_paths(max_files=1)
-        if paths:
-            st = Path(paths[0]).stat()
-            parts.append((st.st_mtime, st.st_size))
-    except Exception:
-        parts.append((0, 0))
+        parts.append((0, 0, 0))
+    if session_paths is None:
+        session_paths = _get_all_session_log_paths(max_files=10)
+    for sp in session_paths:
+        try:
+            st = Path(sp).stat()
+            parts.append((str(sp), st.st_ino, st.st_mtime_ns, st.st_size))
+        except Exception:
+            parts.append((str(sp), 0, 0, 0))
     return tuple(parts)
 
 
 def _parse_all_messages(last_n=100):
     """Parse messages across all recent session logs + portal log.
 
-    TTL-cached (see note above): reuses a recent parse across rapid/concurrent
-    callers so ws_chat's many clients don't each re-parse tens of MB every cycle."""
-    now = time.time()
-    sig = _parse_all_signature()
+    Cached by file signature (see note above): an unchanged set of files costs a few
+    stat() calls, shared by every ws_chat client and REST caller."""
+    session_paths = _get_all_session_log_paths(max_files=10)
+    sig = _parse_all_signature(session_paths)
     cached = _parse_all_cache.get(last_n)
-    if cached:
-        c_expires, c_sig, c_result = cached
-        if c_sig == sig and now < c_expires:
-            return c_result
+    if cached and cached[0] == sig:
+        return cached[1]
 
     all_messages = []
 
     # JSONL session logs
-    for log_path in _get_all_session_log_paths(max_files=10):
+    for log_path in session_paths:
         all_messages.extend(_parse_jsonl_messages_from_file(log_path))
 
     # Portal-sent messages
@@ -740,7 +798,7 @@ def _parse_all_messages(last_n=100):
     deduped = [all_messages[i] for i in sorted(seen_idx.values())]
 
     result = deduped[-last_n:] if len(deduped) > last_n else deduped
-    _parse_all_cache[last_n] = (now + _PARSE_ALL_TTL, sig, result)
+    _parse_all_cache[last_n] = (sig, result)
     return result
 
 
